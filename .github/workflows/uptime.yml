@@ -1,0 +1,208 @@
+name: Uptime
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      test:
+        description: Send a test ntfy notification and exit
+        type: boolean
+        default: false
+
+# contents: write lets the keepalive step push an empty commit.
+# actions: write is required by actions/cache to save state.
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: uptime-admicultura
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Require NTFY_TOPIC secret
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          if [ -z "${NTFY_TOPIC}" ]; then
+            echo "::error::The NTFY_TOPIC secret is missing or empty. Add it under Settings → Secrets and variables → Actions."
+            exit 1
+          fi
+
+      - name: Send test notification
+        if: github.event_name == 'workflow_dispatch' && inputs.test == true
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          set -euo pipefail
+          if ! curl -fsS --max-time 20 --connect-timeout 10 -o /dev/null \
+            -H "Title: Test from GitHub Actions" \
+            -H "Priority: default" \
+            -H "Tags: white_check_mark" \
+            --data-binary "Test notification from the uptime workflow." \
+            --url "https://ntfy.sh/${NTFY_TOPIC}" >/dev/null 2>&1; then
+            echo "::error::Failed to send the test ntfy notification."
+            exit 1
+          fi
+          echo "Test notification sent."
+
+      - name: Restore previous uptime state
+        if: github.event_name != 'workflow_dispatch' || inputs.test != true
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: uptime-state
+          key: uptime-state-${{ github.run_id }}
+          restore-keys: |
+            uptime-state-
+
+      - name: Check site and notify on state change
+        if: github.event_name != 'workflow_dispatch' || inputs.test != true
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          set -euo pipefail
+          mkdir -p uptime-state
+          state_file=uptime-state/state.env
+          prev=up
+          down_since=""
+          if [ -f "${state_file}" ]; then
+            # Written only by this workflow: status=up|down and down_since=<epoch|empty>
+            # shellcheck disable=SC1090
+            . "${state_file}"
+            prev="${status:-up}"
+            down_since="${down_since:-}"
+          fi
+          if [ "${prev}" != "up" ] && [ "${prev}" != "down" ]; then
+            prev=up
+          fi
+
+          probe() {
+            local bodyfile code lower needle
+            bodyfile=$(mktemp)
+            code=$(curl -sS -L --max-time 20 --connect-timeout 10 -o "${bodyfile}" -w '%{http_code}' https://www.admicultura.com) || true
+            if ! [[ "${code}" =~ ^[0-9]{3}$ ]]; then
+              code=000
+            fi
+            reason="HTTP ${code}"
+            down=0
+            if [ "${code}" = "000" ] || [ "${code}" -ge 500 ]; then
+              down=1
+            fi
+            lower=$(tr '[:upper:]' '[:lower:]' < "${bodyfile}" || true)
+            for needle in \
+              "error 1033" \
+              "error code 1033" \
+              "cloudflare tunnel error" \
+              "unable to reach the origin service" \
+              "unable to request the origin service"
+            do
+              if printf '%s' "${lower}" | grep -q -F -- "${needle}"; then
+                down=1
+                reason="matched '${needle}' (HTTP ${code})"
+                break
+              fi
+            done
+            rm -f "${bodyfile}"
+            printf '%s\n%s\n' "${down}" "${reason}"
+          }
+
+          notify() {
+            local title="$1" priority="$2" tags="$3" body="$4"
+            if ! curl -fsS --max-time 20 --connect-timeout 10 -o /dev/null \
+              -H "Title: ${title}" \
+              -H "Priority: ${priority}" \
+              -H "Tags: ${tags}" \
+              --data-binary "${body}" \
+              --url "https://ntfy.sh/${NTFY_TOPIC}" >/dev/null 2>&1; then
+              echo "::error::Failed to send ntfy notification."
+              exit 1
+            fi
+          }
+
+          mapfile -t result < <(probe)
+          down="${result[0]}"
+          reason="${result[1]}"
+          if [ "${down}" = "1" ]; then
+            echo "First check failed (${reason}). Waiting 30s and checking again."
+            sleep 30
+            mapfile -t result < <(probe)
+            down="${result[0]}"
+            reason="${result[1]}"
+            if [ "${down}" = "1" ]; then
+              echo "Second check failed (${reason})."
+            else
+              echo "Second check succeeded (${reason}). Treating the site as up."
+            fi
+          else
+            echo "Site is up (${reason})."
+          fi
+
+          now=$(date +%s)
+          now_cr=$(TZ=America/Costa_Rica date '+%Y-%m-%d %H:%M %Z')
+          new_status="${prev}"
+          new_since="${down_since}"
+
+          if [ "${down}" = "1" ]; then
+            new_status=down
+            if [ "${prev}" != "down" ]; then
+              new_since="${now}"
+              notify "admicultura.com is DOWN" "urgent" "warning" \
+                "admicultura.com is down. Reason: ${reason}. Time: ${now_cr}."
+              echo "Notified: up -> down."
+            else
+              echo "Still down since ${down_since}; no notification."
+            fi
+          else
+            new_status=up
+            new_since=""
+            if [ "${prev}" = "down" ]; then
+              mins=0
+              if [ -n "${down_since}" ]; then
+                mins=$(( (now - down_since) / 60 ))
+                if [ "${mins}" -lt 0 ]; then
+                  mins=0
+                fi
+              fi
+              notify "admicultura.com is back up" "default" "white_check_mark" \
+                "Down about ${mins} min"
+              echo "Notified: down -> up (about ${mins} min)."
+            else
+              echo "Still up; no notification."
+            fi
+          fi
+
+          printf 'status=%s\ndown_since=%s\n' "${new_status}" "${new_since}" > "${state_file}"
+
+      - name: Save uptime state
+        if: success() && (github.event_name != 'workflow_dispatch' || inputs.test != true)
+        uses: actions/cache/save@v4
+        with:
+          path: uptime-state
+          key: uptime-state-${{ github.run_id }}
+
+      - name: Keepalive commit if main is stale
+        if: success() && (github.event_name != 'workflow_dispatch' || inputs.test != true)
+        run: |
+          set -euo pipefail
+          latest=$(git log -1 --format=%ct)
+          now=$(date +%s)
+          age_days=$(( (now - latest) / 86400 ))
+          echo "Latest commit on this checkout is ${age_days} days old."
+          if [ "${age_days}" -ge 45 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "chore: keepalive to keep scheduled workflows enabled"
+            git push origin HEAD:main
+            echo "Pushed empty keepalive commit."
+          else
+            echo "No keepalive commit needed."
+          fi
