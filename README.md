@@ -15,3 +15,4 @@ Create a repository secret named `NTFY_TOPIC` (Settings → Secrets and variable
 3. Click **Run workflow**, check **test**, and run it.
 
 That sends a notification titled "Test from GitHub Actions" and does not change the saved up/down state.
+
